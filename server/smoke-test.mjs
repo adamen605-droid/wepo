@@ -97,7 +97,9 @@ try {
   });
   assert.equal(applyReferral.status, 200, 'new user can apply a valid referral code');
   const referralCount = await request('/api/account', { headers: { Origin: origin, Cookie: firstUserCookie } });
-  assert.equal((await referralCount.json()).referredCount, 1, 'referrer count reflects accepted code');
+  const referralProfile = await referralCount.json();
+  assert.equal(referralProfile.referredCount, 1, 'referrer count reflects accepted code');
+  assert.equal(referralProfile.successfulReferralCount, 0, 'accepted referral is not successful before deposit approval');
   const selfReferral = await request('/api/account/referral', {
     method: 'POST', headers: { ...adminHeaders(firstUserCookie), Origin: origin },
     body: JSON.stringify({ referralCode: firstProfile.referralCode }),
@@ -110,6 +112,10 @@ try {
   });
   assert.equal(withdrawal.status, 201, 'valid withdrawal request is submitted');
   const withdrawalId = (await withdrawal.json()).id;
+  const userWithdrawalList = await request('/api/withdrawals', {
+    headers: { Origin: origin, Cookie: firstUserCookie },
+  });
+  assert.equal((await userWithdrawalList.json()).withdrawals[0].status, 'pending', 'requester sees a pending withdrawal');
   const withdrawalInboxResponse = await request('/api/admin/withdrawals', { headers: adminHeaders(cookie) });
   assert.equal(withdrawalInboxResponse.status, 200, 'withdrawal inbox is admin protected');
   const withdrawalInbox = await withdrawalInboxResponse.json();
@@ -120,10 +126,14 @@ try {
     method: 'POST', headers: adminHeaders(cookie), body: JSON.stringify({ status: 'approved' }),
   });
   assert.equal(reviewWithdrawal.status, 200, 'admin can review withdrawal requests');
+  const reviewedWithdrawalList = await request('/api/withdrawals', {
+    headers: { Origin: origin, Cookie: firstUserCookie },
+  });
+  assert.equal((await reviewedWithdrawalList.json()).withdrawals[0].status, 'approved', 'requester sees admin approval');
 
   const pngHeader = Buffer.from('89504e470d0a1a0a', 'hex');
   const upload = await request('/api/receipts', {
-    method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' },
+    method: 'POST', headers: { ...adminHeaders(secondUserCookie), Origin: origin },
     body: JSON.stringify({ termsAccepted: true, amount: 1000, mimeType: 'image/png', fileData: pngHeader.toString('base64') }),
   });
   assert.equal(upload.status, 201, 'user receipt should be accepted');
@@ -142,8 +152,29 @@ try {
   });
   assert.equal(approve.status, 200, 'admin can review the receipt');
 
-  const userStatus = await request(`/api/receipts/${receiptId}/status`);
+  const userStatus = await request(`/api/receipts/${receiptId}/status`, {
+    headers: { Origin: origin, Cookie: secondUserCookie },
+  });
   assert.equal((await userStatus.json()).status, 'approved', 'user can receive admin review status');
+  const privateReceiptStatus = await request(`/api/receipts/${receiptId}/status`, {
+    headers: { Origin: origin, Cookie: firstUserCookie },
+  });
+  assert.equal(privateReceiptStatus.status, 404, 'another user cannot see this receipt status');
+  const creditedProfileResponse = await request('/api/account', {
+    headers: { Origin: origin, Cookie: firstUserCookie },
+  });
+  const creditedProfile = await creditedProfileResponse.json();
+  assert.equal(creditedProfile.balanceKobo, 50_000, 'referrer receives the ₦500 bonus in available balance');
+  assert.equal(creditedProfile.referralEarningsKobo, 50_000, 'referral earnings reflect the verified bonus');
+  assert.equal(creditedProfile.successfulReferralCount, 1, 'verified referral is counted as successful');
+  const duplicateApproval = await request(`/api/admin/receipts/${receiptId}/status`, {
+    method: 'POST', headers: adminHeaders(cookie), body: JSON.stringify({ status: 'approved' }),
+  });
+  assert.equal(duplicateApproval.status, 200, 'admin can safely re-open an approved receipt');
+  const afterDuplicateApproval = await request('/api/account', {
+    headers: { Origin: origin, Cookie: firstUserCookie },
+  });
+  assert.equal((await afterDuplicateApproval.json()).balanceKobo, 50_000, 'duplicate approval never credits a second bonus');
 
   const removeRecipient = await request('/api/admin/recipient', {
     method: 'DELETE', headers: adminHeaders(cookie),

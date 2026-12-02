@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
@@ -46,20 +47,29 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
   bool termsAccepted = false;
   bool adminSignedIn = false, recipientConfigured = false, adminBusy = false;
   bool receiptBusy = false, receiptsLoading = false;
-  bool accountLoading = true, withdrawalBusy = false, withdrawalsLoading = false;
+  bool accountLoading = true,
+      withdrawalBusy = false,
+      withdrawalsLoading = false,
+      userWithdrawalsLoading = false;
   bool referralSaving = false;
   String? referralCode;
-  int referralCount = 0;
+  int referralCount = 0, balanceKobo = 0, referralEarningsKobo = 0;
   String? recipientMasked;
+  bool recipientLoading = false;
   Uint8List? receiptBytes;
   String? receiptMimeType;
   String? receiptId;
   String? receiptReviewStatus;
   List<Map<String, dynamic>> adminReceipts = [];
   List<Map<String, dynamic>> adminWithdrawals = [];
+  List<Map<String, dynamic>> userWithdrawals = [];
+  Timer? withdrawalStatusTimer;
+  Timer? receiptStatusTimer;
+  Timer? accountStatusTimer;
   int profileIconTaps = 0;
   final adminPassword = TextEditingController();
   final recipientAccount = TextEditingController();
+  final recipientDisplayAccount = TextEditingController();
   final referralInput = TextEditingController();
   final withdrawalName = TextEditingController();
   final withdrawalAccount = TextEditingController();
@@ -73,7 +83,10 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
     submitted = receiptId != null;
     if (submitted) {
       WidgetsBinding.instance.addPostFrameCallback(
-        (_) => refreshReceiptStatus(),
+        (_) {
+          refreshReceiptStatus(showToast: false);
+          startReceiptStatusPolling();
+        },
       );
     }
     WidgetsBinding.instance.addPostFrameCallback((_) => loadAccountProfile());
@@ -81,8 +94,12 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
 
   @override
   void dispose() {
+    withdrawalStatusTimer?.cancel();
+    receiptStatusTimer?.cancel();
+    accountStatusTimer?.cancel();
     adminPassword.dispose();
     recipientAccount.dispose();
+    recipientDisplayAccount.dispose();
     referralInput.dispose();
     withdrawalName.dispose();
     withdrawalAccount.dispose();
@@ -98,6 +115,20 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
       (match) => ',',
     );
     return '₦$grouped';
+  }
+
+  String get depositStatusLabel {
+    if (receiptReviewStatus == 'approved' || approved) return 'Success';
+    if (receiptReviewStatus == 'rejected') return 'Rejected';
+    if (receiptReviewStatus == 'pending' || submitted) return 'Pending';
+    return 'Not started';
+  }
+
+  Color get depositStatusColor {
+    if (receiptReviewStatus == 'approved' || approved) return green;
+    if (receiptReviewStatus == 'rejected') return Colors.red;
+    if (receiptReviewStatus == 'pending' || submitted) return amber;
+    return muted;
   }
 
   void toast(String message, {bool success = true}) {
@@ -154,7 +185,7 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
               ),
               SizedBox(height: 10),
               Text(
-                'Deposits remain pending until reviewed. Referral bonuses and withdrawal requests are not active in this version of the site.',
+        'Deposits and withdrawal requests remain pending until reviewed. An approved withdrawal is not marked paid until the administrator confirms payment.',
               ),
               SizedBox(height: 10),
               Text(
@@ -181,7 +212,25 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
     profileIconTaps++;
     if (profileIconTaps >= 12) {
       profileIconTaps = 0;
-      setState(() => page = 3);
+      selectPage(3);
+    }
+  }
+
+  void selectPage(int value) {
+    if (!mounted) return;
+    setState(() => page = value);
+    if (value == 2) {
+      loadUserWithdrawals();
+      withdrawalStatusTimer?.cancel();
+      withdrawalStatusTimer = Timer.periodic(
+        const Duration(seconds: 15),
+        (_) {
+          if (mounted && page == 2) loadUserWithdrawals(showErrors: false);
+        },
+      );
+    } else {
+      withdrawalStatusTimer?.cancel();
+      withdrawalStatusTimer = null;
     }
   }
 
@@ -219,9 +268,18 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
       if (!mounted) return;
       setState(() {
         referralCode = data['referralCode'] as String?;
-        referralCount = data['referredCount'] as int? ?? 0;
+        referralCount = data['successfulReferralCount'] as int? ?? 0;
+        balanceKobo = data['balanceKobo'] as int? ?? 0;
+        referralEarningsKobo = data['referralEarningsKobo'] as int? ?? 0;
         accountLoading = false;
       });
+      await loadUserWithdrawals(showErrors: false);
+      accountStatusTimer ??= Timer.periodic(
+        const Duration(seconds: 15),
+        (_) {
+          if (mounted) loadAccountProfile();
+        },
+      );
     } catch (error) {
       if (mounted) setState(() => accountLoading = false);
       if (mounted) toast(apiError(error), success: false);
@@ -236,13 +294,41 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
     }
     setState(() => referralSaving = true);
     try {
-      await apiRequest('/api/account/referral', method: 'POST', body: {'referralCode': code});
+      await apiRequest(
+        '/api/account/referral',
+        method: 'POST',
+        body: {'referralCode': code},
+      );
       referralInput.clear();
       if (mounted) toast('Referral code saved to your account.');
+      await loadAccountProfile();
     } catch (error) {
       if (mounted) toast(apiError(error), success: false);
     } finally {
       if (mounted) setState(() => referralSaving = false);
+    }
+  }
+
+  Future<void> loadUserWithdrawals({bool showErrors = true}) async {
+    if (!mounted || userWithdrawalsLoading) return;
+    setState(() => userWithdrawalsLoading = true);
+    try {
+      final response = await apiRequest('/api/withdrawals');
+      final data = jsonDecode(response.body) as Map;
+      final items = (data['withdrawals'] as List? ?? const [])
+          .whereType<Map>()
+          .map((item) => Map<String, dynamic>.from(item))
+          .toList();
+      if (mounted) setState(() => userWithdrawals = items);
+    } catch (error) {
+      if (mounted && showErrors) {
+        toast(
+          apiError(error, fallback: 'Could not refresh withdrawal status.'),
+          success: false,
+        );
+      }
+    } finally {
+      if (mounted) setState(() => userWithdrawalsLoading = false);
     }
   }
 
@@ -255,19 +341,29 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
     }
     setState(() => withdrawalBusy = true);
     try {
-      await apiRequest('/api/withdrawals', method: 'POST', body: {
-        'termsAccepted': true,
-        'accountName': withdrawalName.text.trim(),
-        'bank': bankValue,
-        'accountNumber': withdrawalAccount.text.trim(),
-        'amount': amountValue,
-      });
+      await apiRequest(
+        '/api/withdrawals',
+        method: 'POST',
+        body: {
+          'termsAccepted': true,
+          'accountName': withdrawalName.text.trim(),
+          'bank': bankValue,
+          'accountNumber': withdrawalAccount.text.trim(),
+          'amount': amountValue,
+        },
+      );
       withdrawalName.clear();
       withdrawalAccount.clear();
       withdrawalAmount.clear();
-      if (mounted) toast('Withdrawal request sent to the administrator for review.');
+      await loadUserWithdrawals(showErrors: false);
+      if (mounted)
+        toast('Withdrawal request sent. Status: PENDING.');
     } catch (error) {
-      if (mounted) toast(apiError(error, fallback: 'Withdrawal request could not be sent.'), success: false);
+      if (mounted)
+        toast(
+          apiError(error, fallback: 'Withdrawal request could not be sent.'),
+          success: false,
+        );
     } finally {
       if (mounted) setState(() => withdrawalBusy = false);
     }
@@ -280,7 +376,7 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
     return error is ApiRequestException ? error.message : fallback;
   }
 
-  Future<void> copyRecipientAccount() async {
+  Future<void> loadRecipientAccount({bool copyAfterLoad = false}) async {
     if (!termsAccepted) {
       toast(
         'Accept the Terms & Conditions before requesting payment details.',
@@ -288,6 +384,8 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
       );
       return;
     }
+    if (recipientLoading) return;
+    setState(() => recipientLoading = true);
     try {
       final response = await apiRequest(
         '/api/recipient',
@@ -299,7 +397,11 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
       if (value == null || value.isEmpty) {
         throw StateError('Recipient account is not configured.');
       }
-      await copy(value, 'Recipient account number copied.');
+      if (!mounted || !termsAccepted) return;
+      setState(() => recipientDisplayAccount.text = value);
+      if (copyAfterLoad) {
+        await copy(value, 'Recipient account number copied.');
+      }
     } catch (error) {
       toast(
         apiError(
@@ -309,8 +411,13 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
         ),
         success: false,
       );
+    } finally {
+      if (mounted) setState(() => recipientLoading = false);
     }
   }
+
+  Future<void> copyRecipientAccount() =>
+      loadRecipientAccount(copyAfterLoad: true);
 
   Future<void> adminLogin() async {
     if (adminPassword.text.isEmpty) {
@@ -505,6 +612,7 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
       });
       if (receiptId != null) {
         web.window.sessionStorage.setItem('linkpadi_receipt_id', receiptId!);
+        startReceiptStatusPolling();
       }
       toast('Receipt submitted securely for administrator review.');
     } catch (error) {
@@ -517,7 +625,16 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
     }
   }
 
-  Future<void> refreshReceiptStatus() async {
+  void startReceiptStatusPolling() {
+    receiptStatusTimer?.cancel();
+    if (receiptId == null) return;
+    receiptStatusTimer = Timer.periodic(
+      const Duration(seconds: 15),
+      (_) => refreshReceiptStatus(showToast: false),
+    );
+  }
+
+  Future<void> refreshReceiptStatus({bool showToast = true}) async {
     final id = receiptId;
     if (id == null) return;
     try {
@@ -527,14 +644,23 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
       if (mounted && status != null) {
         setState(() {
           receiptReviewStatus = status;
+          approved = status == 'approved';
         });
-        toast('Receipt status: ${status.toUpperCase()}.');
+        if (showToast) {
+          final label = status == 'approved'
+              ? 'SUCCESS'
+              : status.toUpperCase();
+          toast('Deposit status: $label.');
+        }
+        if (status == 'approved') await loadAccountProfile();
       }
     } catch (error) {
-      toast(
-        apiError(error, fallback: 'Could not refresh receipt status.'),
-        success: false,
-      );
+      if (showToast) {
+        toast(
+          apiError(error, fallback: 'Could not refresh receipt status.'),
+          success: false,
+        );
+      }
     }
   }
 
@@ -574,7 +700,11 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
 
   Future<void> setWithdrawalStatus(String id, String status) async {
     try {
-      await apiRequest('/api/admin/withdrawals/$id/status', method: 'POST', body: {'status': status});
+      await apiRequest(
+        '/api/admin/withdrawals/$id/status',
+        method: 'POST',
+        body: {'status': status},
+      );
       await loadAdminWithdrawals();
       if (mounted) toast('Withdrawal marked $status.');
     } catch (error) {
@@ -673,7 +803,7 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
             if (wide)
               SideNav(
                 page: page,
-                select: (value) => setState(() => page = value),
+                select: selectPage,
               ),
             Expanded(
               child: Column(
@@ -695,7 +825,7 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
           ? null
           : NavigationBar(
               selectedIndex: page > 2 ? 0 : page,
-              onDestinationSelected: (value) => setState(() => page = value),
+              onDestinationSelected: selectPage,
               destinations: const [
                 NavigationDestination(
                   icon: Icon(Icons.person_add_alt_1_outlined),
@@ -784,7 +914,9 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
                 controller: referralInput,
                 textCapitalization: TextCapitalization.characters,
                 maxLength: 10,
-                decoration: fieldDecoration('Enter your referrer’s code').copyWith(counterText: ''),
+                decoration: fieldDecoration(
+                  'Enter your referrer’s code',
+                ).copyWith(counterText: ''),
               ),
             ),
             const SizedBox(width: 8),
@@ -836,14 +968,24 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
         ),
         const SizedBox(height: 8),
         TextFormField(
+          controller: recipientDisplayAccount,
           readOnly: true,
-          decoration: fieldDecoration('').copyWith(
-            suffixIcon: IconButton(
-              tooltip: 'Copy account number',
-              icon: const Icon(Icons.copy_rounded, color: blue),
-              onPressed: copyRecipientAccount,
-            ),
-          ),
+          decoration:
+              fieldDecoration(
+                recipientLoading
+                    ? 'Loading account number…'
+                    : termsAccepted
+                    ? 'Account number will appear here'
+                    : 'Accept terms to view account number',
+              ).copyWith(
+                suffixIcon: IconButton(
+                  tooltip: 'Copy account number',
+                  icon: const Icon(Icons.copy_rounded, color: blue),
+                  onPressed: !termsAccepted || recipientLoading
+                      ? null
+                      : copyRecipientAccount,
+                ),
+              ),
         ),
         const SizedBox(height: 22),
         Row(
@@ -851,8 +993,14 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
           children: [
             Checkbox(
               value: termsAccepted,
-              onChanged: (value) =>
-                  setState(() => termsAccepted = value ?? false),
+              onChanged: (value) {
+                final accepted = value ?? false;
+                setState(() {
+                  termsAccepted = accepted;
+                  if (!accepted) recipientDisplayAccount.clear();
+                });
+                if (accepted) loadRecipientAccount();
+              },
             ),
             Expanded(
               child: Padding(
@@ -959,14 +1107,12 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
                 children: [
                   StatusChip(
                     label:
-                        (receiptReviewStatus ??
-                                (approved ? 'approved' : 'pending'))
+                        (receiptReviewStatus == 'approved'
+                                ? 'SUCCESS'
+                                : receiptReviewStatus ??
+                                      (approved ? 'approved' : 'pending'))
                             .toUpperCase(),
-                    color: receiptReviewStatus == 'approved'
-                        ? green
-                        : receiptReviewStatus == 'rejected'
-                        ? Colors.red
-                        : amber,
+                    color: depositStatusColor,
                   ),
                   const SizedBox(width: 10),
                   TextButton(
@@ -1009,13 +1155,13 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
               children: [
                 MetricCard(
                   title: 'Available balance',
-                  value: '₦0.00',
+                  value: accountLoading ? '…' : money(balanceKobo ~/ 100),
                   icon: Icons.account_balance_wallet_outlined,
                   color: blue,
                 ),
                 MetricCard(
                   title: 'Referral earnings',
-                  value: '₦0.00',
+                  value: accountLoading ? '…' : money(referralEarningsKobo ~/ 100),
                   icon: Icons.card_giftcard_outlined,
                   color: green,
                 ),
@@ -1027,13 +1173,9 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
                 ),
                 MetricCard(
                   title: 'Deposit status',
-                  value: approved
-                      ? 'Active'
-                      : submitted
-                      ? 'Pending'
-                      : 'Not started',
+                  value: depositStatusLabel,
                   icon: Icons.verified_user_outlined,
-                  color: approved ? green : muted,
+                  color: depositStatusColor,
                 ),
               ],
             ),
@@ -1066,23 +1208,65 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const SectionHeading(icon: Icons.share_outlined, title: 'Referral sharing', subtitle: 'Share the website and let people enter your code.'),
+        const SectionHeading(
+          icon: Icons.share_outlined,
+          title: 'Referral sharing',
+          subtitle: 'Share the website and let people enter your code.',
+        ),
         const SizedBox(height: 18),
-        const Text('Your permanent referral code', style: TextStyle(fontWeight: FontWeight.w700, color: navy)),
+        const Text(
+          'Your permanent referral code',
+          style: TextStyle(fontWeight: FontWeight.w700, color: navy),
+        ),
         const SizedBox(height: 8),
-        Row(children: [
-          Expanded(child: SelectableText(accountLoading ? 'Loading…' : (referralCode ?? 'Unavailable'), style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800, letterSpacing: 1.3, color: blue))),
-          IconButton(tooltip: 'Copy referral code', onPressed: referralCode == null ? null : () => copy(referralCode!, 'Referral code copied.'), icon: const Icon(Icons.copy_rounded, color: blue)),
-        ]),
+        Row(
+          children: [
+            Expanded(
+              child: SelectableText(
+                accountLoading ? 'Loading…' : (referralCode ?? 'Unavailable'),
+                style: const TextStyle(
+                  fontSize: 20,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: 1.3,
+                  color: blue,
+                ),
+              ),
+            ),
+            IconButton(
+              tooltip: 'Copy referral code',
+              onPressed: referralCode == null
+                  ? null
+                  : () => copy(referralCode!, 'Referral code copied.'),
+              icon: const Icon(Icons.copy_rounded, color: blue),
+            ),
+          ],
+        ),
         const SizedBox(height: 12),
-        const Text('Website link', style: TextStyle(fontWeight: FontWeight.w700, color: navy)),
+        const Text(
+          'Website link',
+          style: TextStyle(fontWeight: FontWeight.w700, color: navy),
+        ),
         const SizedBox(height: 4),
-        Row(children: [
-          Expanded(child: SelectableText(Uri.base.origin, style: const TextStyle(color: muted))),
-          IconButton(tooltip: 'Copy website link', onPressed: () => copy(Uri.base.origin, 'Website link copied.'), icon: const Icon(Icons.copy_rounded, color: blue)),
-        ]),
+        Row(
+          children: [
+            Expanded(
+              child: SelectableText(
+                Uri.base.origin,
+                style: const TextStyle(color: muted),
+              ),
+            ),
+            IconButton(
+              tooltip: 'Copy website link',
+              onPressed: () => copy(Uri.base.origin, 'Website link copied.'),
+              icon: const Icon(Icons.copy_rounded, color: blue),
+            ),
+          ],
+        ),
         const SizedBox(height: 5),
-        const Text('Invitees open this normal website link, then enter your code in the referral-code field. Referrals are counted when the code is accepted.', style: TextStyle(color: muted, height: 1.45)),
+        const Text(
+          'Share this website link and your code. When an invitee submits a deposit receipt and an administrator approves it, ₦500 is credited to your balance once.',
+          style: TextStyle(color: muted, height: 1.45),
+        ),
       ],
     ),
   );
@@ -1158,21 +1342,117 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
               ),
             ),
             const SizedBox(height: 8),
-            const Text('Submit your request and payout details for administrator review. Requests are not automatic payments; the administrator verifies eligibility and processes them.', style: TextStyle(color: muted, height: 1.45)),
+            const Text(
+              'Submit your request and payout details for administrator review. Requests are not automatic payments; the administrator verifies eligibility and processes them.',
+              style: TextStyle(color: muted, height: 1.45),
+            ),
             const SizedBox(height: 20),
-            Panel(child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-              TextField(controller: withdrawalName, textCapitalization: TextCapitalization.words, decoration: fieldDecoration('Account holder name')),
-              const SizedBox(height: 12),
-              DropdownButtonFormField<String>(initialValue: withdrawalBank, decoration: fieldDecoration('Choose withdrawal bank'), items: banks.map((value) => DropdownMenuItem(value: value, child: Text(value))).toList(), onChanged: (value) => setState(() => withdrawalBank = value)),
-              const SizedBox(height: 12),
-              TextField(controller: withdrawalAccount, keyboardType: TextInputType.number, decoration: fieldDecoration('Withdrawal account number')),
-              const SizedBox(height: 12),
-              TextField(controller: withdrawalAmount, keyboardType: TextInputType.number, decoration: fieldDecoration('Amount (₦)')),
-              const SizedBox(height: 14),
-              FilledButton.icon(onPressed: withdrawalBusy ? null : submitWithdrawal, icon: const Icon(Icons.send_outlined), label: Text(withdrawalBusy ? 'Submitting…' : 'Submit withdrawal request'), style: primaryButton),
-              const SizedBox(height: 8),
-              const Text('Details are encrypted at rest and shown only in the signed-in admin inbox. Double-check the account number before submitting.', style: TextStyle(color: muted, height: 1.4, fontSize: 12)),
-            ])),
+            Panel(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  TextField(
+                    controller: withdrawalName,
+                    textCapitalization: TextCapitalization.words,
+                    decoration: fieldDecoration('Account holder name'),
+                  ),
+                  const SizedBox(height: 12),
+                  DropdownButtonFormField<String>(
+                    initialValue: withdrawalBank,
+                    decoration: fieldDecoration('Choose withdrawal bank'),
+                    items: banks
+                        .map(
+                          (value) => DropdownMenuItem(
+                            value: value,
+                            child: Text(value),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: (value) =>
+                        setState(() => withdrawalBank = value),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: withdrawalAccount,
+                    keyboardType: TextInputType.number,
+                    decoration: fieldDecoration('Withdrawal account number'),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: withdrawalAmount,
+                    keyboardType: TextInputType.number,
+                    decoration: fieldDecoration('Amount (₦)'),
+                  ),
+                  const SizedBox(height: 14),
+                  FilledButton.icon(
+                    onPressed: withdrawalBusy ? null : submitWithdrawal,
+                    icon: const Icon(Icons.send_outlined),
+                    label: Text(
+                      withdrawalBusy
+                          ? 'Submitting…'
+                          : 'Submit withdrawal request',
+                    ),
+                    style: primaryButton,
+                  ),
+                  const SizedBox(height: 8),
+                  const Text(
+                    'Details are encrypted at rest and shown only in the signed-in admin inbox. Double-check the account number before submitting.',
+                    style: TextStyle(color: muted, height: 1.4, fontSize: 12),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 18),
+            Panel(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      const Expanded(
+                        child: Text(
+                          'Your withdrawal requests',
+                          style: TextStyle(fontWeight: FontWeight.w800, color: navy),
+                        ),
+                      ),
+                      IconButton(
+                        onPressed: userWithdrawalsLoading ? null : loadUserWithdrawals,
+                        tooltip: 'Refresh withdrawal status',
+                        icon: const Icon(Icons.refresh),
+                      ),
+                    ],
+                  ),
+                  if (userWithdrawalsLoading) const LinearProgressIndicator(),
+                  if (!userWithdrawalsLoading && userWithdrawals.isEmpty)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 10),
+                      child: Text('No withdrawal requests yet.', style: TextStyle(color: muted)),
+                    ),
+                  ...userWithdrawals.map((request) {
+                    final status = request['status'] as String? ?? 'pending';
+                    final color = status == 'paid' || status == 'approved'
+                        ? green
+                        : status == 'rejected'
+                            ? Colors.red
+                            : amber;
+                    final label = status == 'approved' || status == 'paid'
+                        ? 'SUCCESS'
+                        : status.toUpperCase();
+                    return ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.account_balance_wallet_outlined, color: blue),
+                      title: Text(money(request['amount'] as int? ?? 0)),
+                      subtitle: Text(
+                        status == 'approved'
+                            ? 'Approved by admin; payment may still be processing.'
+                            : 'Submitted ${request['createdAt'] ?? ''}',
+                      ),
+                      trailing: StatusChip(label: label, color: color),
+                    );
+                  }),
+                ],
+              ),
+            ),
           ],
         ),
       ),
@@ -1279,13 +1559,34 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
       const SizedBox(height: 24),
       const Divider(),
       const SizedBox(height: 12),
-      Row(children: [
-        const Expanded(child: Text('Withdrawal inbox', style: TextStyle(fontSize: 19, fontWeight: FontWeight.w800, color: navy))),
-        IconButton(onPressed: withdrawalsLoading ? null : loadAdminWithdrawals, tooltip: 'Refresh withdrawal requests', icon: const Icon(Icons.refresh_rounded, color: blue)),
-      ]),
+      Row(
+        children: [
+          const Expanded(
+            child: Text(
+              'Withdrawal inbox',
+              style: TextStyle(
+                fontSize: 19,
+                fontWeight: FontWeight.w800,
+                color: navy,
+              ),
+            ),
+          ),
+          IconButton(
+            onPressed: withdrawalsLoading ? null : loadAdminWithdrawals,
+            tooltip: 'Refresh withdrawal requests',
+            icon: const Icon(Icons.refresh_rounded, color: blue),
+          ),
+        ],
+      ),
       if (withdrawalsLoading) const LinearProgressIndicator(),
       if (!withdrawalsLoading && adminWithdrawals.isEmpty)
-        const Padding(padding: EdgeInsets.symmetric(vertical: 12), child: Text('No withdrawal requests have been submitted.', style: TextStyle(color: muted)))
+        const Padding(
+          padding: EdgeInsets.symmetric(vertical: 12),
+          child: Text(
+            'No withdrawal requests have been submitted.',
+            style: TextStyle(color: muted),
+          ),
+        )
       else
         ...adminWithdrawals.map(adminWithdrawalCard),
       const SizedBox(height: 10),
@@ -1385,28 +1686,73 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
   Widget adminWithdrawalCard(Map<String, dynamic> request) {
     final id = request['id'] as String? ?? '';
     final status = request['status'] as String? ?? 'pending';
-    final color = status == 'paid' || status == 'approved' ? green : status == 'rejected' ? Colors.red : amber;
+    final color = status == 'paid' || status == 'approved'
+        ? green
+        : status == 'rejected'
+        ? Colors.red
+        : amber;
     return Container(
       width: double.infinity,
       margin: const EdgeInsets.only(top: 10),
       padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(color: const Color(0xFFF8F9FC), borderRadius: BorderRadius.circular(12), border: Border.all(color: const Color(0xFFE3E8F1))),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Row(children: [Expanded(child: Text('Withdrawal • ${money(request['amount'] as int? ?? 0)}', style: const TextStyle(fontWeight: FontWeight.w700, color: navy))), StatusChip(label: status.toUpperCase(), color: color)]),
-        const SizedBox(height: 8),
-        Text('Name: ${request['accountName'] ?? '—'}'),
-        Text('Bank: ${request['bank'] ?? '—'}'),
-        SelectableText('Account: ${request['accountNumber'] ?? '—'}'),
-        Text('User referral code: ${request['accountCode'] ?? '—'}'),
-        Text('Submitted: ${request['createdAt'] ?? ''}', style: const TextStyle(color: muted, fontSize: 12)),
-        if (status == 'pending')
-          Wrap(spacing: 8, children: [
-            FilledButton.tonal(onPressed: id.isEmpty ? null : () => setWithdrawalStatus(id, 'approved'), child: const Text('Approve')),
-            OutlinedButton(onPressed: id.isEmpty ? null : () => setWithdrawalStatus(id, 'rejected'), child: const Text('Reject')),
-          ])
-        else if (status == 'approved')
-          OutlinedButton(onPressed: id.isEmpty ? null : () => setWithdrawalStatus(id, 'paid'), child: const Text('Mark paid')),
-      ]),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF8F9FC),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: const Color(0xFFE3E8F1)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  'Withdrawal • ${money(request['amount'] as int? ?? 0)}',
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w700,
+                    color: navy,
+                  ),
+                ),
+              ),
+              StatusChip(label: status.toUpperCase(), color: color),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text('Name: ${request['accountName'] ?? '—'}'),
+          Text('Bank: ${request['bank'] ?? '—'}'),
+          SelectableText('Account: ${request['accountNumber'] ?? '—'}'),
+          Text('User referral code: ${request['accountCode'] ?? '—'}'),
+          Text(
+            'Submitted: ${request['createdAt'] ?? ''}',
+            style: const TextStyle(color: muted, fontSize: 12),
+          ),
+          if (status == 'pending')
+            Wrap(
+              spacing: 8,
+              children: [
+                FilledButton.tonal(
+                  onPressed: id.isEmpty
+                      ? null
+                      : () => setWithdrawalStatus(id, 'approved'),
+                  child: const Text('Approve'),
+                ),
+                OutlinedButton(
+                  onPressed: id.isEmpty
+                      ? null
+                      : () => setWithdrawalStatus(id, 'rejected'),
+                  child: const Text('Reject'),
+                ),
+              ],
+            )
+          else if (status == 'approved')
+            OutlinedButton(
+              onPressed: id.isEmpty
+                  ? null
+                  : () => setWithdrawalStatus(id, 'paid'),
+              child: const Text('Mark paid'),
+            ),
+        ],
+      ),
     );
   }
 

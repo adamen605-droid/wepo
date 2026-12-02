@@ -20,6 +20,7 @@ const encryptionKey = Buffer.from(process.env.RECIPIENT_ENCRYPTION_KEY ?? '', 'h
 const secureCookie = process.env.COOKIE_SECURE === 'true';
 const sessions = new Map();
 const loginFailures = new Map();
+let referralCreditQueue = Promise.resolve();
 const sessionMaxAgeMs = 8 * 60 * 60 * 1000;
 
 if (adminPassword.length < 16) throw new Error('Set ADMIN_PASSWORD to a unique value of at least 16 characters.');
@@ -137,7 +138,7 @@ async function listAccounts() {
   try { files = await readdir(accountsDir); }
   catch (error) { if (error.code === 'ENOENT') return []; throw error; }
   return (await Promise.all(files.filter(file => /^[a-f0-9]{64}\.json$/.test(file)).map(async file => {
-    try { return JSON.parse(await readFile(path.join(accountsDir, file), 'utf8')); }
+    try { return { id: file.slice(0, -5), ...JSON.parse(await readFile(path.join(accountsDir, file), 'utf8')) }; }
     catch { return null; }
   }))).filter(Boolean);
 }
@@ -173,6 +174,30 @@ async function listWithdrawals() {
 
 function receiptMetadataPath(id) { return path.join(receiptsDir, `${id}.json`); }
 function receiptImagePath(id) { return path.join(receiptsDir, `${id}.enc`); }
+
+function creditVerifiedReferral(userId, receiptId, creditedAt) {
+  const task = referralCreditQueue.then(async () => {
+    const referred = await readAccount(userId);
+    if (!referred?.referrerCode) return;
+    const referrer = (await listAccounts()).find(item => item.referralCode === referred.referrerCode);
+    if (!referrer) return;
+    const credits = Array.isArray(referrer.referralCredits) ? referrer.referralCredits : [];
+    if (!credits.some(item => item.userId === userId)) {
+      credits.push({ userId, receiptId, amountKobo: 50_000, creditedAt });
+      referrer.referralCredits = credits;
+      referrer.referralEarningsKobo = (Number.isSafeInteger(referrer.referralEarningsKobo) ? referrer.referralEarningsKobo : 0) + 50_000;
+      referrer.balanceKobo = (Number.isSafeInteger(referrer.balanceKobo) ? referrer.balanceKobo : 0) + 50_000;
+      await writeFile(accountPath(referrer.id), JSON.stringify(referrer), { mode: 0o600 });
+    }
+    if (referred.referralBonusCredited !== true) {
+      referred.referralBonusCredited = true;
+      referred.referralBonusCreditedAt = creditedAt;
+      await writeFile(accountPath(userId), JSON.stringify(referred), { mode: 0o600 });
+    }
+  });
+  referralCreditQueue = task.catch(() => {});
+  return task;
+}
 
 async function saveEncryptedReceipt(id, bytes) {
   const iv = randomBytes(12);
@@ -252,11 +277,13 @@ const server = createServer(async (req, res) => {
     if (url.pathname === '/api/account' && req.method === 'GET') {
       if (!originAllowed(req)) { json(res, 403, { error: 'Origin not allowed' }); return; }
       const current = await currentAccount(req, res, true);
-      const peopleReferred = (await listAccounts()).filter(item => item.referrerCode === current.account.referralCode).length;
+      const referredAccounts = (await listAccounts()).filter(item => item.referrerCode === current.account.referralCode);
       json(res, 200, {
         referralCode: current.account.referralCode,
-        referredCount: peopleReferred,
-        balanceKobo: 0,
+        referredCount: referredAccounts.length,
+        successfulReferralCount: referredAccounts.filter(item => item.referralBonusCredited === true).length,
+        balanceKobo: Number.isSafeInteger(current.account.balanceKobo) ? current.account.balanceKobo : 0,
+        referralEarningsKobo: Number.isSafeInteger(current.account.referralEarningsKobo) ? current.account.referralEarningsKobo : 0,
         referrerCode: current.account.referrerCode,
       }); return;
     }
@@ -274,6 +301,18 @@ const server = createServer(async (req, res) => {
       current.account.referrerCode = code;
       await writeFile(accountPath(current.id), JSON.stringify(current.account), { mode: 0o600 });
       json(res, 200, { ok: true, referrerCode: code }); return;
+    }
+
+    if (url.pathname === '/api/withdrawals' && req.method === 'GET') {
+      if (!originAllowed(req)) { json(res, 403, { error: 'Origin not allowed' }); return; }
+      const current = await currentAccount(req, res, false);
+      if (!current) { json(res, 200, { withdrawals: [] }); return; }
+      const withdrawals = (await listWithdrawals())
+        .filter(item => item.accountCode === current.account.referralCode)
+        .map(({ id, amount, status, createdAt, reviewedAt }) => ({
+          id, amount, status, createdAt, reviewedAt: reviewedAt ?? null,
+        }));
+      json(res, 200, { withdrawals }); return;
     }
 
     if (url.pathname === '/api/withdrawals' && req.method === 'POST') {
@@ -372,6 +411,9 @@ const server = createServer(async (req, res) => {
         receipt.status = body.status;
         receipt.reviewedAt = new Date().toISOString();
         await writeFile(receiptMetadataPath(receipt.id), JSON.stringify(receipt), { mode: 0o600 });
+        if (body.status === 'approved' && receipt.userId) {
+          await creditVerifiedReferral(receipt.userId, receipt.id, receipt.reviewedAt);
+        }
         json(res, 200, { id: receipt.id, status: receipt.status, reviewedAt: receipt.reviewedAt }); return;
       }
       if (url.pathname === '/api/admin/recipient' && req.method === 'GET') {
@@ -407,7 +449,8 @@ const server = createServer(async (req, res) => {
       await mkdir(receiptsDir, { recursive: true, mode: 0o700 });
       const id = randomBytes(16).toString('hex');
       const createdAt = new Date().toISOString();
-      const receipt = { id, amount: body.amount, mimeType: body.mimeType, extension, createdAt, status: 'pending' };
+      const current = await currentAccount(req, res, true);
+      const receipt = { id, userId: current.id, amount: body.amount, mimeType: body.mimeType, extension, createdAt, status: 'pending' };
       await saveEncryptedReceipt(id, bytes);
       await writeFile(receiptMetadataPath(id), JSON.stringify(receipt), { mode: 0o600 });
       json(res, 201, { id, status: receipt.status, createdAt }); return;
@@ -415,8 +458,11 @@ const server = createServer(async (req, res) => {
 
     const publicReceiptStatus = url.pathname.match(/^\/api\/receipts\/([a-f0-9]{32})\/status$/);
     if (publicReceiptStatus && req.method === 'GET') {
+      if (!originAllowed(req)) { json(res, 403, { error: 'Origin not allowed' }); return; }
+      const current = await currentAccount(req, res, false);
+      if (!current) { json(res, 404, { error: 'Receipt not found' }); return; }
       const receipt = await readReceiptMetadata(publicReceiptStatus[1]);
-      if (!receipt) { json(res, 404, { error: 'Receipt not found' }); return; }
+      if (!receipt || receipt.userId !== current.id) { json(res, 404, { error: 'Receipt not found' }); return; }
       json(res, 200, { id: receipt.id, status: receipt.status, reviewedAt: receipt.reviewedAt ?? null }); return;
     }
 

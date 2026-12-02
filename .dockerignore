@@ -1,0 +1,13 @@
+.git
+.github
+.dart_tool
+.flutter-plugins-dependencies
+.idea
+.pub
+.pub-cache
+build
+coverage
+node_modules
+server/private
+server/.env
+.env

@@ -131,18 +131,29 @@ async function loadRecipient() {
     const record = JSON.parse(await readFile(recipientFile, 'utf8'));
     const decipher = createDecipheriv('aes-256-gcm', encryptionKey, Buffer.from(record.iv, 'hex'));
     decipher.setAuthTag(Buffer.from(record.tag, 'hex'));
-    return Buffer.concat([decipher.update(Buffer.from(record.data, 'hex')), decipher.final()]).toString('utf8');
+    const plaintext = Buffer.concat([decipher.update(Buffer.from(record.data, 'hex')), decipher.final()]).toString('utf8');
+    try {
+      const value = JSON.parse(plaintext);
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        const accountNumber = String(value.accountNumber ?? '').replace(/\s/g, '');
+        const accountName = String(value.accountName ?? 'Safe Haven').trim() || 'Safe Haven';
+        if (/^\d{10}$/.test(accountNumber)) return { accountNumber, accountName };
+      }
+    } catch {}
+    // Preserve recipient settings saved by older versions, which encrypted only the number.
+    const accountNumber = plaintext.replace(/\s/g, '');
+    return /^\d{10}$/.test(accountNumber) ? { accountNumber, accountName: 'Safe Haven' } : null;
   } catch (error) {
     if (error.code === 'ENOENT') return null;
     throw error;
   }
 }
 
-async function saveRecipient(accountNumber) {
+async function saveRecipient(accountNumber, accountName) {
   await mkdir(privateDir, { recursive: true });
   const iv = randomBytes(12);
   const cipher = createCipheriv('aes-256-gcm', encryptionKey, iv);
-  const encrypted = Buffer.concat([cipher.update(accountNumber, 'utf8'), cipher.final()]);
+  const encrypted = Buffer.concat([cipher.update(JSON.stringify({ accountNumber, accountName }), 'utf8'), cipher.final()]);
   await writeFile(recipientFile, JSON.stringify({ iv: iv.toString('hex'), tag: cipher.getAuthTag().toString('hex'), data: encrypted.toString('hex') }), { mode: 0o600 });
 }
 
@@ -458,14 +469,22 @@ const server = createServer(async (req, res) => {
       }
       if (url.pathname === '/api/admin/recipient' && req.method === 'GET') {
         const value = await loadRecipient();
-        json(res, 200, { configured: Boolean(value), masked: value ? `••••••${value.slice(-4)}` : null }); return;
+        json(res, 200, {
+          configured: Boolean(value),
+          masked: value ? `••••••${value.accountNumber.slice(-4)}` : null,
+          accountName: value?.accountName ?? 'Safe Haven',
+        }); return;
       }
       if (url.pathname === '/api/admin/recipient' && req.method === 'PUT') {
         const body = await readBody(req);
-        const value = String(body.accountNumber ?? '').replace(/\s/g, '');
-        if (!/^\d{10}$/.test(value)) { json(res, 400, { error: 'Enter a valid 10-digit account number' }); return; }
-        await saveRecipient(value);
-        json(res, 200, { configured: true, masked: `••••••${value.slice(-4)}` }); return;
+        const current = await loadRecipient();
+        const submittedNumber = String(body.accountNumber ?? '').replace(/\s/g, '');
+        const accountNumber = submittedNumber || current?.accountNumber || '';
+        const accountName = String(body.accountName ?? current?.accountName ?? 'Safe Haven').trim();
+        if (!/^\d{10}$/.test(accountNumber)) { json(res, 400, { error: 'Enter a valid 10-digit account number' }); return; }
+        if (accountName.length < 2 || accountName.length > 80) { json(res, 400, { error: 'Enter a recipient name between 2 and 80 characters' }); return; }
+        await saveRecipient(accountNumber, accountName);
+        json(res, 200, { configured: true, masked: `••••••${accountNumber.slice(-4)}`, accountName }); return;
       }
       if (url.pathname === '/api/admin/recipient' && req.method === 'DELETE') {
         try { await unlink(recipientFile); } catch (error) { if (error.code !== 'ENOENT') throw error; }
@@ -510,7 +529,7 @@ const server = createServer(async (req, res) => {
       if (!originAllowed(req)) { json(res, 403, { error: 'Origin not allowed' }); return; }
       const value = await loadRecipient();
       if (!value) { json(res, 503, { error: 'Recipient account is not configured' }); return; }
-      json(res, 200, { accountNumber: value }); return;
+      json(res, 200, { accountNumber: value.accountNumber, accountName: value.accountName }); return;
     }
 
     if (url.pathname === '/api/recipient' && req.method === 'POST') {
@@ -519,7 +538,7 @@ const server = createServer(async (req, res) => {
       if (body.termsAccepted !== true) { json(res, 400, { error: 'Accept the terms before requesting payment details' }); return; }
       const value = await loadRecipient();
       if (!value) { json(res, 503, { error: 'Recipient account is not configured' }); return; }
-      json(res, 200, { accountNumber: value }); return;
+      json(res, 200, { accountNumber: value.accountNumber, accountName: value.accountName }); return;
     }
 
     if (req.method === 'GET' || req.method === 'HEAD') { await serveFile(req, res); return; }

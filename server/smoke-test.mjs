@@ -63,7 +63,7 @@ try {
 
   const saveRecipient = await request('/api/admin/recipient', {
     method: 'PUT', headers: adminHeaders(cookie),
-    body: JSON.stringify({ accountNumber: '0000000000' }),
+    body: JSON.stringify({ accountNumber: '0000000000', accountName: 'Safe Haven' }),
   });
   assert.equal(saveRecipient.status, 200, 'admin can save a recipient account');
 
@@ -71,7 +71,19 @@ try {
     headers: { Origin: origin },
   });
   assert.equal(visibleAccount.status, 200, 'same-origin page can load the recipient account for display');
-  assert.equal((await visibleAccount.json()).accountNumber, '0000000000');
+  const visibleRecipient = await visibleAccount.json();
+  assert.equal(visibleRecipient.accountNumber, '0000000000');
+  assert.equal(visibleRecipient.accountName, 'Safe Haven');
+
+  const updateRecipientName = await request('/api/admin/recipient', {
+    method: 'PUT', headers: adminHeaders(cookie),
+    body: JSON.stringify({ accountName: 'Safe Haven Updated' }),
+  });
+  assert.equal(updateRecipientName.status, 200, 'admin can update the recipient name without changing the number');
+  const updatedRecipient = await request('/api/recipient', { headers: { Origin: origin } });
+  assert.deepEqual(await updatedRecipient.json(), {
+    accountNumber: '0000000000', accountName: 'Safe Haven Updated',
+  });
   const crossOriginVisibleAccount = await request('/api/recipient', {
     headers: { Origin: 'https://not-the-app.example' },
   });

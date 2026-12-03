@@ -54,6 +54,7 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
   bool referralSaving = false;
   String? referralCode;
   int referralCount = 0, balanceKobo = 0, referralEarningsKobo = 0;
+  String recipientDisplayName = 'Safe Haven';
   String? recipientMasked;
   bool recipientLoading = false;
   Uint8List? receiptBytes;
@@ -67,9 +68,11 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
   Timer? withdrawalStatusTimer;
   Timer? receiptStatusTimer;
   Timer? accountStatusTimer;
+  Timer? recipientStatusTimer;
   int profileIconTaps = 0;
   final adminPassword = TextEditingController();
   final recipientAccount = TextEditingController();
+  final recipientNameInput = TextEditingController(text: 'Safe Haven');
   final recipientDisplayAccount = TextEditingController();
   final referralInput = TextEditingController();
   final withdrawalName = TextEditingController();
@@ -91,6 +94,9 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
       );
     }
     WidgetsBinding.instance.addPostFrameCallback((_) => loadRecipientAccount());
+    recipientStatusTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (mounted) loadRecipientAccount(showErrors: false);
+    });
     WidgetsBinding.instance.addPostFrameCallback((_) => loadAccountProfile());
   }
 
@@ -99,8 +105,10 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
     withdrawalStatusTimer?.cancel();
     receiptStatusTimer?.cancel();
     accountStatusTimer?.cancel();
+    recipientStatusTimer?.cancel();
     adminPassword.dispose();
     recipientAccount.dispose();
+    recipientNameInput.dispose();
     recipientDisplayAccount.dispose();
     referralInput.dispose();
     withdrawalName.dispose();
@@ -380,30 +388,36 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
     return error is ApiRequestException ? error.message : fallback;
   }
 
-  Future<void> loadRecipientAccount({bool copyAfterLoad = false}) async {
+  Future<void> loadRecipientAccount({bool copyAfterLoad = false, bool showErrors = true}) async {
     if (recipientLoading) return;
     setState(() => recipientLoading = true);
     try {
       final response = await apiRequest('/api/recipient');
-      final value =
-          (jsonDecode(response.body) as Map)['accountNumber'] as String?;
+      final data = jsonDecode(response.body) as Map;
+      final value = data['accountNumber'] as String?;
+      final accountName = data['accountName'] as String? ?? 'Safe Haven';
       if (value == null || value.isEmpty) {
         throw StateError('Recipient account is not configured.');
       }
       if (!mounted) return;
-      setState(() => recipientDisplayAccount.text = value);
+      setState(() {
+        recipientDisplayAccount.text = value;
+        recipientDisplayName = accountName;
+      });
       if (copyAfterLoad) {
         await copy(value, 'Recipient account number copied.');
       }
     } catch (error) {
-      toast(
-        apiError(
-          error,
-          fallback:
-              'Recipient account is not configured or the secure service is unavailable.',
-        ),
-        success: false,
-      );
+      if (showErrors) {
+        toast(
+          apiError(
+            error,
+            fallback:
+                'Recipient account is not configured or the secure service is unavailable.',
+          ),
+          success: false,
+        );
+      }
     } finally {
       if (mounted) setState(() => recipientLoading = false);
     }
@@ -452,6 +466,7 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
         setState(() {
           recipientConfigured = data['configured'] == true;
           recipientMasked = data['masked'] as String?;
+          recipientNameInput.text = data['accountName'] as String? ?? 'Safe Haven';
         });
       }
     } catch (error) {
@@ -465,7 +480,10 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
       final response = await apiRequest(
         '/api/admin/recipient',
         method: 'PUT',
-        body: {'accountNumber': recipientAccount.text},
+        body: {
+          'accountNumber': recipientAccount.text,
+          'accountName': recipientNameInput.text,
+        },
       );
       final data = jsonDecode(response.body) as Map;
       recipientAccount.clear();
@@ -473,6 +491,7 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
         setState(() {
           recipientConfigured = true;
           recipientMasked = data['masked'] as String?;
+          recipientDisplayName = data['accountName'] as String? ?? recipientNameInput.text.trim();
         });
       }
       if (mounted) toast('Registration-fee recipient account saved securely.');
@@ -494,6 +513,8 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
         setState(() {
           recipientConfigured = false;
           recipientMasked = null;
+          recipientDisplayName = 'Safe Haven';
+          recipientNameInput.text = 'Safe Haven';
         });
       }
       if (mounted) toast('Recipient account removed.');
@@ -980,9 +1001,9 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
             border: Border.all(color: const Color(0xFFDCE2EF)),
             borderRadius: BorderRadius.circular(11),
           ),
-          child: const Text(
-            'Safe Haven',
-            style: TextStyle(color: navy, fontWeight: FontWeight.w700),
+          child: Text(
+            recipientDisplayName,
+            style: const TextStyle(color: navy, fontWeight: FontWeight.w700),
           ),
         ),
         const SizedBox(height: 16),
@@ -1521,16 +1542,23 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
       ),
       const SizedBox(height: 12),
       TextField(
+        controller: recipientNameInput,
+        maxLength: 80,
+        textCapitalization: TextCapitalization.words,
+        decoration: fieldDecoration('Recipient account name'),
+      ),
+      const SizedBox(height: 12),
+      TextField(
         controller: recipientAccount,
         keyboardType: TextInputType.number,
         maxLength: 10,
-        decoration: fieldDecoration('New 10-digit account number'),
+        decoration: fieldDecoration('New 10-digit account number (optional to keep current)'),
       ),
       const SizedBox(height: 12),
       FilledButton.icon(
         onPressed: adminBusy ? null : saveRecipient,
         icon: const Icon(Icons.save_outlined),
-        label: const Text('Save recipient account'),
+        label: const Text('Save recipient details'),
         style: primaryButton,
       ),
       if (recipientConfigured) ...[

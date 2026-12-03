@@ -27,7 +27,7 @@ class LinkPadiApp extends StatelessWidget {
       useMaterial3: true,
       scaffoldBackgroundColor: canvas,
       colorScheme: ColorScheme.fromSeed(seedColor: blue),
-      fontFamily: 'Arial',
+      fontFamily: 'Times New Roman',
     ),
     home: const LinkPadiHome(),
   );
@@ -63,6 +63,7 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
   List<Map<String, dynamic>> adminReceipts = [];
   List<Map<String, dynamic>> adminWithdrawals = [];
   List<Map<String, dynamic>> userWithdrawals = [];
+  final Set<String> viewedAdminReceiptIds = {};
   Timer? withdrawalStatusTimer;
   Timer? receiptStatusTimer;
   Timer? accountStatusTimer;
@@ -89,6 +90,7 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
         },
       );
     }
+    WidgetsBinding.instance.addPostFrameCallback((_) => loadRecipientAccount());
     WidgetsBinding.instance.addPostFrameCallback((_) => loadAccountProfile());
   }
 
@@ -121,7 +123,7 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
     if (receiptReviewStatus == 'approved' || approved) return 'Success';
     if (receiptReviewStatus == 'rejected') return 'Rejected';
     if (receiptReviewStatus == 'pending' || submitted) return 'Pending';
-    return 'Not started';
+    return '₦0.00';
   }
 
   Color get depositStatusColor {
@@ -356,14 +358,16 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
       withdrawalAccount.clear();
       withdrawalAmount.clear();
       await loadUserWithdrawals(showErrors: false);
-      if (mounted)
+      if (mounted) {
         toast('Withdrawal request sent. Status: PENDING.');
+      }
     } catch (error) {
-      if (mounted)
+      if (mounted) {
         toast(
           apiError(error, fallback: 'Withdrawal request could not be sent.'),
           success: false,
         );
+      }
     } finally {
       if (mounted) setState(() => withdrawalBusy = false);
     }
@@ -377,27 +381,16 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
   }
 
   Future<void> loadRecipientAccount({bool copyAfterLoad = false}) async {
-    if (!termsAccepted) {
-      toast(
-        'Accept the Terms & Conditions before requesting payment details.',
-        success: false,
-      );
-      return;
-    }
     if (recipientLoading) return;
     setState(() => recipientLoading = true);
     try {
-      final response = await apiRequest(
-        '/api/recipient',
-        method: 'POST',
-        body: {'termsAccepted': true},
-      );
+      final response = await apiRequest('/api/recipient');
       final value =
           (jsonDecode(response.body) as Map)['accountNumber'] as String?;
       if (value == null || value.isEmpty) {
         throw StateError('Recipient account is not configured.');
       }
-      if (!mounted || !termsAccepted) return;
+      if (!mounted) return;
       setState(() => recipientDisplayAccount.text = value);
       if (copyAfterLoad) {
         await copy(value, 'Recipient account number copied.');
@@ -661,6 +654,37 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
           success: false,
         );
       }
+    }
+  }
+
+  Future<void> viewAndMarkAdminReceipt(String id, String mimeType) async {
+    await viewAdminReceipt(id, mimeType);
+    if (mounted) setState(() => viewedAdminReceiptIds.add(id));
+  }
+
+  Future<void> deleteAdminReceipt(String id) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Delete receipt?'),
+        content: const Text('This permanently deletes the receipt image and removes it from the user’s receipt status. Make sure you have finished reviewing it.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Delete permanently')),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    try {
+      await apiRequest('/api/admin/receipts/$id', method: 'DELETE');
+      if (!mounted) return;
+      setState(() {
+        adminReceipts.removeWhere((receipt) => receipt['id'] == id);
+        viewedAdminReceiptIds.remove(id);
+      });
+      toast('Receipt deleted for both admin and user.');
+    } catch (error) {
+      if (mounted) toast(apiError(error, fallback: 'Could not delete the receipt.'), success: false);
     }
   }
 
@@ -974,16 +998,12 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
               fieldDecoration(
                 recipientLoading
                     ? 'Loading account number…'
-                    : termsAccepted
-                    ? 'Account number will appear here'
-                    : 'Accept terms to view account number',
+                    : 'Recipient account number',
               ).copyWith(
                 suffixIcon: IconButton(
                   tooltip: 'Copy account number',
                   icon: const Icon(Icons.copy_rounded, color: blue),
-                  onPressed: !termsAccepted || recipientLoading
-                      ? null
-                      : copyRecipientAccount,
+                  onPressed: recipientLoading ? null : copyRecipientAccount,
                 ),
               ),
         ),
@@ -997,9 +1017,7 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
                 final accepted = value ?? false;
                 setState(() {
                   termsAccepted = accepted;
-                  if (!accepted) recipientDisplayAccount.clear();
                 });
-                if (accepted) loadRecipientAccount();
               },
             ),
             Expanded(
@@ -1656,10 +1674,16 @@ class _LinkPadiHomeState extends State<LinkPadiHome> {
             runSpacing: 8,
             children: [
               OutlinedButton.icon(
-                onPressed: id.isEmpty ? null : () => viewAdminReceipt(id, mime),
+                onPressed: id.isEmpty ? null : () => viewAndMarkAdminReceipt(id, mime),
                 icon: const Icon(Icons.visibility_outlined),
                 label: const Text('View receipt'),
               ),
+              if (viewedAdminReceiptIds.contains(id))
+                TextButton.icon(
+                  onPressed: id.isEmpty ? null : () => deleteAdminReceipt(id),
+                  icon: const Icon(Icons.delete_outline, color: Colors.red),
+                  label: const Text('Delete receipt'),
+                ),
               if (status == 'pending') ...[
                 FilledButton.tonalIcon(
                   onPressed: id.isEmpty

@@ -22,7 +22,7 @@ const server = spawn(process.execPath, [serverEntry], {
     ...process.env,
     ADMIN_PASSWORD: 'smoke-test-password-unique',
     RECIPIENT_ENCRYPTION_KEY: 'a'.repeat(64),
-    APP_ORIGIN: origin,
+    APP_ORIGIN: 'https://stale-config.example/',
     COOKIE_SECURE: 'false',
     HOST: '127.0.0.1',
     PORT: String(port),
@@ -66,6 +66,16 @@ try {
     body: JSON.stringify({ accountNumber: '0000000000' }),
   });
   assert.equal(saveRecipient.status, 200, 'admin can save a recipient account');
+
+  const visibleAccount = await request('/api/recipient', {
+    headers: { Origin: origin },
+  });
+  assert.equal(visibleAccount.status, 200, 'same-origin page can load the recipient account for display');
+  assert.equal((await visibleAccount.json()).accountNumber, '0000000000');
+  const crossOriginVisibleAccount = await request('/api/recipient', {
+    headers: { Origin: 'https://not-the-app.example' },
+  });
+  assert.equal(crossOriginVisibleAccount.status, 403, 'recipient account display remains same-origin only');
 
   const crossOrigin = await request('/api/recipient', {
     method: 'POST', headers: { Origin: 'https://not-the-app.example', 'Content-Type': 'application/json' },
@@ -175,6 +185,15 @@ try {
     headers: { Origin: origin, Cookie: firstUserCookie },
   });
   assert.equal((await afterDuplicateApproval.json()).balanceKobo, 50_000, 'duplicate approval never credits a second bonus');
+
+  const deleteReceipt = await request(`/api/admin/receipts/${receiptId}`, {
+    method: 'DELETE', headers: adminHeaders(cookie),
+  });
+  assert.equal(deleteReceipt.status, 200, 'admin can delete a reviewed receipt');
+  const deletedStatus = await request(`/api/receipts/${receiptId}/status`, {
+    headers: { Origin: origin, Cookie: secondUserCookie },
+  });
+  assert.equal(deletedStatus.status, 404, 'deleting a receipt removes it for the user as well');
 
   const removeRecipient = await request('/api/admin/recipient', {
     method: 'DELETE', headers: adminHeaders(cookie),

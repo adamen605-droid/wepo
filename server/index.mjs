@@ -41,13 +41,44 @@ function json(res, status, body) {
 
 function originAllowed(req) {
   const origin = req.headers.origin;
-  // Browsers commonly omit Origin on same-origin safe requests such as GET.
-  // Keep writes origin-checked; GETs remain protected by same-origin policy and
-  // admin session authentication where applicable.
-  if (!origin) return ['GET', 'HEAD'].includes(req.method);
-  const expected = process.env.APP_ORIGIN;
-  if (expected) return origin === expected;
-  return origin === `http://${req.headers.host}` || origin === `https://${req.headers.host}`;
+  const normalize = value => {
+    try { return new URL(value).origin; }
+    catch { return null; }
+  };
+  const allowed = new Set();
+  const addOrigin = value => {
+    const normalized = normalize(value);
+    if (normalized && normalized !== 'null') allowed.add(normalized);
+  };
+  addOrigin(process.env.APP_ORIGIN);
+
+  // Render terminates TLS before forwarding to Node. Build candidate public
+  // origins from proxy headers and Host, supporting comma-separated chains.
+  const protos = String(req.headers['x-forwarded-proto'] ?? '')
+    .split(',').map(value => value.trim()).filter(Boolean);
+  if (protos.length === 0) protos.push(req.socket.encrypted ? 'https' : 'http');
+  const hosts = [
+    req.headers['x-forwarded-host'],
+    req.headers['x-original-host'],
+    req.headers.host,
+  ].flatMap(value => String(value ?? '').split(',').map(part => part.trim()).filter(Boolean));
+  for (const host of new Set(hosts)) {
+    for (const proto of new Set(protos)) addOrigin(`${proto}://${host}`);
+  }
+
+  if (origin) {
+    const normalized = normalize(origin);
+    if (!normalized || normalized === 'null') return false;
+    if (allowed.has(normalized)) return true;
+    // Some reverse proxies report an internal host. In that case, only trust
+    // browser-marked same-origin requests whose Referer agrees with Origin.
+    return req.headers['sec-fetch-site'] === 'same-origin'
+      && normalize(req.headers.referer) === normalized;
+  }
+
+  if (['GET', 'HEAD'].includes(req.method)) return true;
+  return req.headers['sec-fetch-site'] === 'same-origin'
+    && allowed.has(normalize(req.headers.referer));
 }
 
 function readBody(req, maxBytes = 16_384) {
@@ -388,6 +419,15 @@ const server = createServer(async (req, res) => {
         const receipts = await listReceipts();
         json(res, 200, { receipts }); return;
       }
+      const adminDeleteReceipt = url.pathname.match(/^\/api\/admin\/receipts\/([a-f0-9]{32})$/);
+      if (adminDeleteReceipt && req.method === 'DELETE') {
+        const receipt = await readReceiptMetadata(adminDeleteReceipt[1]);
+        if (!receipt) { json(res, 404, { error: 'Receipt not found' }); return; }
+        try { await unlink(receiptImagePath(receipt.id)); }
+        catch (error) { if (error.code !== 'ENOENT') throw error; }
+        await unlink(receiptMetadataPath(receipt.id));
+        json(res, 200, { id: receipt.id, deleted: true }); return;
+      }
       const adminReceiptFile = url.pathname.match(/^\/api\/admin\/receipts\/([a-f0-9]{32})\/file$/);
       if (adminReceiptFile && req.method === 'GET') {
         const receipt = await readReceiptMetadata(adminReceiptFile[1]);
@@ -464,6 +504,13 @@ const server = createServer(async (req, res) => {
       const receipt = await readReceiptMetadata(publicReceiptStatus[1]);
       if (!receipt || receipt.userId !== current.id) { json(res, 404, { error: 'Receipt not found' }); return; }
       json(res, 200, { id: receipt.id, status: receipt.status, reviewedAt: receipt.reviewedAt ?? null }); return;
+    }
+
+    if (url.pathname === '/api/recipient' && req.method === 'GET') {
+      if (!originAllowed(req)) { json(res, 403, { error: 'Origin not allowed' }); return; }
+      const value = await loadRecipient();
+      if (!value) { json(res, 503, { error: 'Recipient account is not configured' }); return; }
+      json(res, 200, { accountNumber: value }); return;
     }
 
     if (url.pathname === '/api/recipient' && req.method === 'POST') {
